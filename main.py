@@ -14,6 +14,10 @@ import json
 import logging
 import base64
 import html
+import uuid
+import hmac
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 
 # =========================================================
@@ -144,6 +148,27 @@ LZT_API_BASE = os.getenv("LZT_API_BASE", "https://prod-api.lzt.market").strip()
 AUTO_DELIVERY = os.getenv("AUTO_DELIVERY", "true").strip().lower() in ("1", "true", "yes", "on")
 
 MIN_DEPOSIT_STARS = int(os.getenv("MIN_DEPOSIT_STARS", "10"))
+
+# =========================================================
+# BANKA BOT — пополнение по СБП
+# =========================================================
+# BANKA_API_KEY        — API-ключ магазина (bk_live_...). Без него кнопка СБП скрыта.
+# BANKA_WEBHOOK_SECRET — webhook-секрет из кабинета (НЕ API-ключ). Нужен для вебхука.
+# BANKA_CALLBACK_URL   — публичный https-адрес вебхука, например https://example.com/banka/webhook
+#                        (можно не задавать, если адрес указан в настройках кабинета)
+# BANKA_METHOD         — способ оплаты, по умолчанию sbp (пусто = выбор способа на странице оплаты)
+# MIN_SBP_DEPOSIT      — минимальная сумма пополнения по СБП, ₽
+# PORT / WEBHOOK_PORT  — порт встроенного приёмника вебхуков
+BANKA_API_KEY = os.getenv("BANKA_API_KEY", "").strip()
+BANKA_API_BASE = os.getenv("BANKA_API_BASE", "https://api.banka.bot").strip().rstrip("/")
+BANKA_WEBHOOK_SECRET = os.getenv("BANKA_WEBHOOK_SECRET", "").strip()
+BANKA_CALLBACK_URL = os.getenv("BANKA_CALLBACK_URL", "").strip()
+BANKA_METHOD = os.getenv("BANKA_METHOD", "sbp").strip().lower()
+MIN_SBP_DEPOSIT = int(os.getenv("MIN_SBP_DEPOSIT", "100"))
+WEBHOOK_PORT = int(os.getenv("PORT", os.getenv("WEBHOOK_PORT", "8080")))
+WEBHOOK_PATH = os.getenv("BANKA_WEBHOOK_PATH", "/banka/webhook").strip() or "/banka/webhook"
+if not WEBHOOK_PATH.startswith("/"):
+    WEBHOOK_PATH = "/" + WEBHOOK_PATH
 
 # =========================================================
 # КАТАЛОГ АККАУНТОВ (все 136)
@@ -287,23 +312,6 @@ CATALOG = {
     "OM": ("🇴🇲", "Оман", "+968", 454, 464, 489, "OM"),
     "KW": ("🇰🇼", "Кувейт", "+965", 500, 510, 535, "KW"),
     "NO": ("🇳🇴", "Норвегия", "+47", 549, 559, 584, "NO"),
-}
-
-# =========================================================
-# КЕЙСЫ (случайная страна из набора за фиксированную цену)
-# Формат: "код": (эмодзи, название, цена, [ключи стран из CATALOG])
-# =========================================================
-
-CASES = {
-    # (эмодзи, название, цена, [(ключ_страны, вес), ...])
-    "small": ("📦", "Маленький", 50, [("MM", 1), ("CL", 1), ("US", 1)]),
-    "medium": ("🎁", "Средний", 75, [
-        ("CM", 1), ("CA", 1), ("ID", 1), ("BD", 1), ("GB", 1),
-        ("TH", 1), ("BR", 1), ("UZ", 1), ("DZ", 1), ("IR", 1), ("CU", 1),
-    ]),
-    "big": ("💎", "Большой", 175, [
-        ("CZ", 47), ("JP", 47), ("RU", 1),
-    ]),
 }
 
 # Страны, которых нет в обычном каталоге и которые можно получить
@@ -846,7 +854,6 @@ def main_menu():
         _custom_emoji_button("Баланс", "balance", "6082571236221655509"),
         _custom_emoji_button("Заказы", "orders", "6082281261504666830"),
     )
-    kb.row(types.InlineKeyboardButton("🎰 Mystery Box", callback_data="cases_menu"))
     kb.row(types.InlineKeyboardButton("🎟 Промокод", callback_data="promo_enter"))
     kb.row(
         _custom_emoji_button("Поддержка", "support", "5776159202649051327")
@@ -877,6 +884,8 @@ def admin_menu():
 
 def deposit_menu():
     kb = types.InlineKeyboardMarkup(row_width=1)
+    if BANKA_API_KEY:
+        kb.row(types.InlineKeyboardButton("🏦 СБП", callback_data="sbp_menu"))
     kb.row(types.InlineKeyboardButton("⭐ Telegram Stars", callback_data="stars_menu"))
     kb.row(types.InlineKeyboardButton("◀️ Назад", callback_data="home"))
     return kb
@@ -951,23 +960,6 @@ def search_results_keyboard(matches):
     kb.add(types.InlineKeyboardButton("📋 Все аккаунты", callback_data="tg_accounts"))
     kb.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
     return kb
-
-def cases_keyboard():
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    for key, (emoji, name, price, prizes) in CASES.items():
-        kb.add(types.InlineKeyboardButton(
-            f"{emoji} {name}  •  {price} ₽", callback_data=f"case_open:{key}"
-        ))
-    kb.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
-    return kb
-
-def _case_countries_text(case_key):
-    _, _, _, prizes = CASES[case_key]
-    lines = []
-    for country_key, weight in prizes:
-        flag, name, *_ = get_country_info(country_key)
-        lines.append(f"{flag} {name}")
-    return "\n".join(lines)
 
 # =========================================================
 # СТАРТ
@@ -1405,168 +1397,6 @@ def _process_lolz_purchase(user_id, chat_id, message_id, country_key):
         pass
 
 # =========================================================
-# КЕЙСЫ
-# =========================================================
-
-@bot.callback_query_handler(func=lambda call: call.data == "cases_menu")
-def cases_menu(call):
-    try:
-        bot.delete_message(call.message.chat.id, call.message.message_id)
-    except Exception:
-        pass
-    bot.send_message(
-        call.message.chat.id,
-        "🎰 <b>Mystery Box</b>\n\n"
-        "Оплачиваете фиксированную цену и получаете случайный Telegram-аккаунт "
-        "из набора стран, привязанного к Mystery Box.\n\n"
-        "Выберите Mystery Box:",
-        reply_markup=cases_keyboard()
-    )
-    bot.answer_callback_query(call.id)
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("case_open:"))
-def case_open(call):
-    key = call.data.split(":", 1)[1]
-    if key not in CASES:
-        bot.answer_callback_query(call.id, "❌ Mystery Box не найден", show_alert=True)
-        return
-    emoji, name, price, prizes = CASES[key]
-    bal = get_balance(call.from_user.id)
-    kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton(f"✅ Открыть за {price} ₽", callback_data=f"case_confirm:{key}"))
-    kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="cases_menu"))
-    bot.edit_message_text(
-        f"{emoji} <b>Mystery Box «{name}»</b>\n\n"
-        f"🎲 Возможные призы:\n{_case_countries_text(key)}\n\n"
-        f"╰━━━━━━━━━━━━━━━━━━╯\n"
-        f"💰 Цена: <b>{price} ₽</b>\n"
-        f"💳 Баланс: <b>{bal:.2f} ₽</b>",
-        call.message.chat.id, call.message.message_id,
-        reply_markup=kb
-    )
-    bot.answer_callback_query(call.id)
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("case_confirm:"))
-def case_confirm(call):
-    key = call.data.split(":", 1)[1]
-    if key not in CASES:
-        bot.answer_callback_query(call.id, "❌ Mystery Box не найден", show_alert=True)
-        return
-
-    emoji, name, price, prizes = CASES[key]
-    user_id = call.from_user.id
-    bal = get_balance(user_id)
-
-    if bal < price:
-        need = price - bal
-        kb = types.InlineKeyboardMarkup()
-        kb.add(types.InlineKeyboardButton("💰 Пополнить баланс", callback_data="deposit"))
-        kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="cases_menu"))
-        bot.edit_message_text(
-            f"❌ <b>Недостаточно средств</b>\n\n"
-            f"💰 Цена: <b>{price} ₽</b>\n"
-            f"💳 Баланс: <b>{bal:.2f} ₽</b>\n"
-            f"Не хватает: <b>{need:.2f} ₽</b>",
-            call.message.chat.id, call.message.message_id, reply_markup=kb
-        )
-        return
-
-    bot.edit_message_text(
-        "🎰 <b>Открываем Mystery Box...</b>",
-        call.message.chat.id, call.message.message_id
-    )
-    bot.answer_callback_query(call.id)
-
-    try:
-        _process_case_purchase(user_id, call.message.chat.id, call.message.message_id, key)
-    except Exception as e:
-        logger.error(f"case open error: {e}")
-        kb_back = types.InlineKeyboardMarkup()
-        kb_back.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
-        try:
-            bot.send_message(user_id,
-                "❌ Ошибка при открытии Mystery Box. Деньги не списаны. Попробуйте позже.",
-                reply_markup=kb_back)
-        except:
-            pass
-
-def _process_case_purchase(user_id, chat_id, message_id, case_key):
-    """Открытие кейса: списывает цену, выбирает случайный приз (с учётом весов) и
-    ставит заказ в очередь на ручную выдачу администратором (без автовыдачи)."""
-    case_emoji, case_name, case_price, prizes = CASES[case_key]
-    countries = [c for c, w in prizes]
-    weights = [w for c, w in prizes]
-    country_key = random.choices(countries, weights=weights, k=1)[0]
-    flag, name, prefix, pmin, pmax, our_price, lolz_country = get_country_info(country_key)
-
-    kb_home = types.InlineKeyboardMarkup()
-    kb_home.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
-
-    def send_err(text):
-        try:
-            bot.send_message(chat_id, text, reply_markup=kb_home)
-        except:
-            pass
-
-    # Списываем баланс и создаём заказ, ожидающий ручной выдачи
-    with db_lock:
-        cur.execute("UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?",
-                    (case_price, user_id, case_price))
-        if cur.rowcount != 1:
-            conn.rollback()
-            send_err("❌ Недостаточно средств или ошибка списания.")
-            return
-        cur.execute("""INSERT INTO orders
-            (user_id, product_id, item_id, price, status, created, country_key, lolz_item_id, phone)
-            VALUES (?, 0, 0, ?, 'pending', ?, ?, '', '')""",
-            (user_id, case_price, int(time.time()), country_key))
-        order_id = cur.lastrowid
-        conn.commit()
-
-    kb_result = types.InlineKeyboardMarkup()
-    kb_result.add(types.InlineKeyboardButton("📋 Мои заказы", callback_data="orders"))
-    kb_result.add(types.InlineKeyboardButton("🆘 Поддержка", callback_data="support"))
-    kb_result.add(types.InlineKeyboardButton("◀️ Главное меню", callback_data="home"))
-
-    new_bal = get_balance(user_id)
-    try:
-        anim = bot.send_message(chat_id, f"{case_emoji} <b>Открываем Mystery Box «{case_name}»...</b>")
-        time.sleep(0.8)
-        bot.edit_message_text(
-            "🎉 <b>Приз выпал!</b>",
-            chat_id, anim.message_id
-        )
-        time.sleep(0.5)
-        bot.delete_message(chat_id, anim.message_id)
-    except Exception:
-        pass
-
-    bot.send_message(
-        chat_id,
-        f"🎁 <b>Mystery Box «{case_name}» открыт!</b>\n\n"
-        f"🌍 Приз: <b>{flag} {name}</b>\n"
-        f"📦 Заказ: <b>#{order_id}</b>\n\n"
-        f"💸 Потрачено: <b>{case_price} ₽</b>\n"
-        f"💳 Остаток: <b>{new_bal:.2f} ₽</b>\n\n"
-        f"⏳ Аккаунт выдаст администратор вручную, ожидайте.",
-        reply_markup=kb_result
-    )
-
-    # Уведомление админу о призе из кейса — для ручной выдачи
-    try:
-        username = f"@{bot.get_chat(user_id).username}" if bot.get_chat(user_id).username else f"ID {user_id}"
-        bot.send_message(
-            ADMIN_ID,
-            f"🎰 <b>Призы рандом · Mystery Box «{case_name}» #{order_id}</b>\n\n"
-            f"👤 {username} (ID {user_id})\n"
-            f"🌍 Выпало: {flag} {name}\n"
-            f"💰 Оплачено: {case_price} ₽\n\n"
-            f"⚠️ Требуется ручная выдача аккаунта."
-        )
-    except:
-        pass
-
-# =========================================================
 # SMS КОД
 # =========================================================
 
@@ -1961,12 +1791,21 @@ def balance_page(call):
 
 @bot.callback_query_handler(func=lambda call: call.data == "deposit")
 def deposit(call):
-    bot.edit_message_text(
-        f"💰 <b>Пополнение баланса</b>\n\n"
-        f"⭐ Stars: от {MIN_DEPOSIT_STARS} ₽\n\n"
-        f"Выберите способ:",
-        call.message.chat.id, call.message.message_id, reply_markup=deposit_menu()
+    text = (
+        "💰 <b>Пополнение баланса</b>\n\n"
+        + (f"🏦 СБП: от {MIN_SBP_DEPOSIT} ₽\n" if BANKA_API_KEY else "")
+        + f"⭐ Stars: от {MIN_DEPOSIT_STARS} ₽\n\n"
+        "Выберите способ:"
     )
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id,
+                              reply_markup=deposit_menu())
+    except Exception:
+        bot.send_message(call.message.chat.id, text, reply_markup=deposit_menu())
 
 @bot.callback_query_handler(func=lambda call: call.data == "stars_menu")
 def stars_menu(call):
@@ -2068,6 +1907,414 @@ def stars_success(message):
         reply_markup=main_menu()
     )
 
+
+
+# =========================================================
+# ПОПОЛНЕНИЕ ПО СБП (BANKA BOT)
+# =========================================================
+
+MAX_SBP_DEPOSIT = 100000
+
+
+def _banka_headers(extra=None):
+    headers = {
+        "Authorization": f"Bearer {BANKA_API_KEY}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _banka_notify_admin(text):
+    try:
+        bot.send_message(ADMIN_ID, text)
+    except Exception:
+        pass
+
+
+def banka_create_payment(user_id, amount):
+    """Создаёт платёж в BANKA BOT. Возвращает (данные_платежа, None) или (None, текст_ошибки)."""
+    if not BANKA_API_KEY:
+        return None, "Оплата по СБП временно недоступна."
+
+    body = {
+        "amount": amount,
+        "currency": "RUB",
+        "order_id": f"dep_{user_id}_{int(time.time())}",
+    }
+    if BANKA_METHOD:
+        body["method"] = BANKA_METHOD
+    if BANKA_CALLBACK_URL:
+        body["callback_url"] = BANKA_CALLBACK_URL
+
+    idem_key = str(uuid.uuid4())
+    for attempt in range(5):
+        try:
+            r = requests.post(
+                f"{BANKA_API_BASE}/v1/payments", json=body,
+                headers=_banka_headers({"Idempotency-Key": idem_key}), timeout=20,
+            )
+        except requests.RequestException as e:
+            # Обрыв связи: повторяем ТОТ ЖЕ запрос с тем же ключом — дубль платежа не создастся.
+            logger.error(f"BANKA create: сетевая ошибка (попытка {attempt + 1}): {e}")
+            time.sleep(1.5)
+            continue
+
+        if r.status_code in (200, 201):
+            try:
+                return r.json(), None
+            except ValueError:
+                return None, "Платёжная система вернула некорректный ответ."
+
+        try:
+            err = r.json()
+        except ValueError:
+            err = {}
+        code = str(err.get("error", ""))
+        msg = str(err.get("message", ""))
+        logger.error(f"BANKA create: HTTP {r.status_code} {code} {msg}")
+
+        # 400 = платёж не создан, значит тело можно менять и брать новый ключ.
+        if r.status_code == 400 and "method" in body and (code == "method_unavailable" or "method" in msg.lower()):
+            logger.warning("BANKA: способ оплаты не принят, создаём платёж без method")
+            body.pop("method")
+            idem_key = str(uuid.uuid4())
+            continue
+        if r.status_code == 400 and "order_id" in body and "order_id" in msg:
+            body.pop("order_id")
+            idem_key = str(uuid.uuid4())
+            continue
+        if r.status_code in (429, 500, 502, 503, 504) or (r.status_code == 409 and code == "invalid_request"):
+            time.sleep(2)
+            continue
+
+        if code == "amount_not_supported":
+            return None, "Эта сумма не подходит для оплаты. Выберите другую сумму."
+        if code in ("unauthorized", "payments_closed"):
+            _banka_notify_admin(f"⚠️ BANKA BOT: {code}\n{msg[:500]}")
+            return None, "Оплата по СБП временно недоступна. Попробуйте позже."
+        return None, "Не удалось создать счёт. Попробуйте позже."
+    return None, "Платёжная система не отвечает. Попробуйте позже."
+
+
+def banka_get_payment(payment_id):
+    """GET /v1/payments/{id}. Возвращает словарь платежа или None."""
+    try:
+        r = requests.get(f"{BANKA_API_BASE}/v1/payments/{payment_id}",
+                         headers=_banka_headers(), timeout=15)
+        if r.status_code != 200:
+            logger.error(f"BANKA get {payment_id}: HTTP {r.status_code} {r.text[:200]}")
+            return None
+        data = r.json()
+        if isinstance(data, dict) and isinstance(data.get("payment"), dict):
+            data = data["payment"]
+        return data if isinstance(data, dict) else None
+    except (requests.RequestException, ValueError) as e:
+        logger.error(f"BANKA get {payment_id}: {e}")
+        return None
+
+
+_BANKA_FAIL_TEXT = {
+    "expired": "⌛ Счёт на оплату истёк. Деньги не списаны. Создайте новый счёт.",
+    "cancelled": "❌ Платёж отменён.",
+    "failed": "❌ Платёж не прошёл. Если деньги списались, напишите в поддержку.",
+    "underpaid": "⚠️ Поступила неполная сумма. Напишите в поддержку, мы разберёмся вручную.",
+}
+
+
+def _banka_apply_status(payment_id, status):
+    """Идемпотентно применяет статус платежа. Баланс зачисляется ровно один раз.
+    Возвращает True, если баланс был зачислен именно этим вызовом."""
+    status = str(status or "").lower()
+    if not payment_id or status in ("", "pending"):
+        return False
+    try:
+        with db_lock:
+            cur.execute("SELECT user_id, amount, status FROM payments "
+                        "WHERE payment_id=? AND currency='RUB'", (payment_id,))
+            row = cur.fetchone()
+            if not row or row[2] != "pending":
+                return False
+            user_id, amount = row[0], float(row[1])
+            cur.execute("UPDATE payments SET status=? WHERE payment_id=? AND status='pending'",
+                        (status, payment_id))
+            if cur.rowcount != 1:
+                conn.rollback()
+                return False
+            if status == "paid":
+                cur.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (amount, user_id))
+            conn.commit()
+    except Exception as e:
+        logger.error(f"BANKA apply {payment_id}: {e}")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+
+    if status == "paid":
+        try:
+            bot.send_message(
+                user_id,
+                f"✅ <b>Оплата получена!</b>\n\n🏦 СБП\n"
+                f"💰 Зачислено: <b>{amount:.2f} ₽</b>\n"
+                f"💳 Баланс: <b>{get_balance(user_id):.2f} ₽</b>",
+                reply_markup=main_menu()
+            )
+        except Exception as e:
+            logger.warning(f"BANKA: не удалось уведомить {user_id}: {e}")
+        _banka_notify_admin(f"🏦 Пополнение по СБП: {amount:.2f} ₽ · user {user_id}")
+        return True
+
+    text = _BANKA_FAIL_TEXT.get(status)
+    if text:
+        try:
+            bot.send_message(user_id, text)
+        except Exception:
+            pass
+    if status == "underpaid":
+        _banka_notify_admin(f"⚠️ СБП: недоплата\nuser {user_id}\npayment_id {payment_id}")
+    return False
+
+
+def _banka_poll_loop():
+    """Подстраховка на случай, если вебхук не дошёл: проверяем ожидающие платежи."""
+    while True:
+        try:
+            time.sleep(20)
+            cutoff = int(time.time()) - 6 * 3600
+            with db_lock:
+                cur.execute("SELECT payment_id FROM payments "
+                            "WHERE currency='RUB' AND status='pending' AND created>?", (cutoff,))
+                ids = [r[0] for r in cur.fetchall()]
+            for pid in ids:
+                data = banka_get_payment(pid)
+                if data:
+                    _banka_apply_status(pid, data.get("status"))
+                time.sleep(0.3)
+        except Exception as e:
+            logger.error(f"BANKA poll: {e}")
+
+
+class _BankaWebhookHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _reply(self, code, body=b"ok"):
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self._reply(200)
+
+    def do_POST(self):
+        if self.path.split("?", 1)[0].rstrip("/") != WEBHOOK_PATH.rstrip("/"):
+            self._reply(404, b"not found")
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 1_000_000:
+            self._reply(400, b"bad request")
+            return
+        raw = self.rfile.read(length)
+
+        # Подпись: hex(HMAC-SHA256(webhook_secret, сырое тело запроса)).
+        signature = (self.headers.get("X-Webhook-Signature") or "").strip().lower()
+        expected = hmac.new(BANKA_WEBHOOK_SECRET.encode(), raw, hashlib.sha256).hexdigest()
+        if not BANKA_WEBHOOK_SECRET or not hmac.compare_digest(signature.encode(), expected.encode()):
+            logger.warning("BANKA webhook: неверная подпись")
+            self._reply(400, b"bad signature")
+            return
+
+        try:
+            event = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            self._reply(400, b"bad json")
+            return
+        payment = event.get("payment") if isinstance(event, dict) else None
+        if isinstance(payment, dict):
+            _banka_apply_status(payment.get("payment_id"), payment.get("status"))
+        # Любой подписанный вебхук подтверждаем 200, иначе он будет приходить повторно.
+        self._reply(200)
+
+
+def _start_banka_background():
+    if not BANKA_API_KEY:
+        logger.info("BANKA_API_KEY не задан: оплата по СБП отключена")
+        return
+    threading.Thread(target=_banka_poll_loop, daemon=True).start()
+    if BANKA_WEBHOOK_SECRET:
+        try:
+            server = ThreadingHTTPServer(("0.0.0.0", WEBHOOK_PORT), _BankaWebhookHandler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            logger.info(f"Приёмник вебхуков BANKA: порт {WEBHOOK_PORT}, путь {WEBHOOK_PATH}")
+        except OSError as e:
+            logger.error(f"Не удалось запустить приёмник вебхуков: {e}")
+    else:
+        logger.info("BANKA_WEBHOOK_SECRET не задан: вебхук выключен, платежи проверяются опросом")
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "sbp_menu")
+def sbp_menu(call):
+    if not BANKA_API_KEY:
+        bot.answer_callback_query(call.id, "Оплата по СБП временно недоступна", show_alert=True)
+        return
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    buttons = [types.InlineKeyboardButton(f"{a} ₽", callback_data=f"sbp:{a}")
+               for a in (100, 250, 500, 1000, 2500, 5000) if a >= MIN_SBP_DEPOSIT]
+    for i in range(0, len(buttons), 2):
+        kb.row(*buttons[i:i + 2])
+    kb.add(types.InlineKeyboardButton("✏️ Своя сумма", callback_data="sbp_custom"))
+    kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="deposit"))
+    text = (
+        "🏦 <b>Пополнение по СБП</b>\n\n"
+        "Оплата через Систему быстрых платежей в приложении вашего банка.\n"
+        "Баланс пополняется автоматически.\n"
+        f"Минимум: {MIN_SBP_DEPOSIT} ₽\n\nВыберите сумму:"
+    )
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb)
+    except Exception:
+        bot.send_message(call.message.chat.id, text, reply_markup=kb)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("sbp:"))
+def sbp_pick(call):
+    try:
+        amount = int(call.data.split(":", 1)[1])
+    except ValueError:
+        bot.answer_callback_query(call.id, "❌ Некорректная сумма", show_alert=True)
+        return
+    if not (MIN_SBP_DEPOSIT <= amount <= MAX_SBP_DEPOSIT):
+        bot.answer_callback_query(call.id, "❌ Некорректная сумма", show_alert=True)
+        return
+    bot.answer_callback_query(call.id, "⏳ Создаём счёт...")
+    _sbp_create_and_send(call.from_user.id, call.message.chat.id, amount)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "sbp_custom")
+def sbp_custom(call):
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(
+        call.message.chat.id,
+        f"✏️ <b>Своя сумма</b>\n\nВведите сумму пополнения в рублях "
+        f"(от {MIN_SBP_DEPOSIT} до {MAX_SBP_DEPOSIT}):"
+    )
+    bot.register_next_step_handler(msg, process_custom_sbp_amount)
+
+
+def process_custom_sbp_amount(message):
+    user_id = message.from_user.id
+    raw = (message.text or "").strip().replace(" ", "").replace(",", ".")
+    try:
+        value = float(raw)
+        if not value.is_integer():
+            raise ValueError
+        amount = int(value)
+    except ValueError:
+        bot.send_message(user_id, "❌ Введите целую сумму в рублях, например: 750")
+        return
+    if amount < MIN_SBP_DEPOSIT or amount > MAX_SBP_DEPOSIT:
+        bot.send_message(user_id, f"❌ Сумма должна быть от {MIN_SBP_DEPOSIT} до {MAX_SBP_DEPOSIT} ₽.")
+        return
+    _sbp_create_and_send(user_id, message.chat.id, amount)
+
+
+def _sbp_create_and_send(user_id, chat_id, amount):
+    kb_back = types.InlineKeyboardMarkup()
+    kb_back.add(types.InlineKeyboardButton("◀️ Назад", callback_data="sbp_menu"))
+
+    data, err = banka_create_payment(user_id, amount)
+    if err:
+        bot.send_message(chat_id, f"❌ {err}", reply_markup=kb_back)
+        return
+    payment_id = data.get("payment_id")
+    pay_url = data.get("payment_url")
+    if not payment_id or not pay_url:
+        logger.error(f"BANKA: неполный ответ при создании платежа: {str(data)[:300]}")
+        bot.send_message(chat_id, "❌ Платёжная система вернула неполные данные. Попробуйте позже.",
+                         reply_markup=kb_back)
+        return
+
+    try:
+        with db_lock:
+            cur.execute(
+                "INSERT INTO payments (user_id, payment_id, amount, currency, status, created) "
+                "VALUES (?, ?, ?, 'RUB', 'pending', ?)",
+                (user_id, str(payment_id), float(amount), int(time.time()))
+            )
+            conn.commit()
+    except Exception as e:
+        logger.error(f"BANKA: не удалось сохранить платёж {payment_id}: {e}")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        _banka_notify_admin(f"⚠️ СБП: платёж создан, но не сохранён в БД!\n"
+                            f"user {user_id}\npayment_id {payment_id}\nсумма {amount} ₽\n{e}")
+        bot.send_message(chat_id, "❌ Ошибка сохранения платежа. Обратитесь в поддержку.",
+                         reply_markup=kb_back)
+        return
+
+    try:
+        total = float(data.get("amount_total") or amount)
+    except (TypeError, ValueError):
+        total = float(amount)
+    text = (
+        "🏦 <b>Счёт на оплату по СБП</b>\n\n"
+        f"💰 Зачислится на баланс: <b>{amount} ₽</b>\n"
+    )
+    if total != float(amount):
+        text += f"💳 К оплате: <b>{total:g} ₽</b> (с учётом комиссии)\n"
+    text += (
+        "\n⏱ Счёт действует 1 час.\n"
+        "После оплаты баланс пополнится автоматически, обычно в течение минуты."
+    )
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton("💳 Оплатить по СБП", url=pay_url))
+    kb.add(types.InlineKeyboardButton("🔄 Проверить оплату", callback_data=f"sbp_check:{payment_id}"))
+    kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="deposit"))
+    bot.send_message(chat_id, text, reply_markup=kb)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("sbp_check:"))
+def sbp_check(call):
+    payment_id = call.data.split(":", 1)[1]
+    with db_lock:
+        cur.execute("SELECT user_id, status FROM payments WHERE payment_id=? AND currency='RUB'",
+                    (payment_id,))
+        row = cur.fetchone()
+    if not row or row[0] != call.from_user.id:
+        bot.answer_callback_query(call.id, "❌ Платёж не найден", show_alert=True)
+        return
+    if row[1] == "paid":
+        bot.answer_callback_query(call.id, "✅ Оплата уже зачислена на баланс", show_alert=True)
+        return
+    if row[1] != "pending":
+        bot.answer_callback_query(call.id, "Этот счёт закрыт. Создайте новый.", show_alert=True)
+        return
+    data = banka_get_payment(payment_id)
+    if not data:
+        bot.answer_callback_query(call.id, "Не удалось проверить. Попробуйте через минуту.", show_alert=True)
+        return
+    status = str(data.get("status", "")).lower()
+    if status == "pending":
+        bot.answer_callback_query(call.id, "⏳ Оплата ещё не поступила. Оплатите счёт и проверьте снова.",
+                                  show_alert=True)
+        return
+    bot.answer_callback_query(call.id)
+    _banka_apply_status(payment_id, status)
 
 
 # =========================================================
@@ -3404,6 +3651,7 @@ if __name__ == "__main__":
     print(f"✅ Стран в каталоге: {len(CATALOG)}")
     print(f"✅ Stars: мин. {MIN_DEPOSIT_STARS} ₽")
     print("=" * 55)
+    _start_banka_background()
     try:
         bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
     except Exception as e:
